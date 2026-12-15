@@ -1,3 +1,14 @@
+0.1.0   2026/12/15
+- reverse check: --axfr (zone transfer) and --extra (probe more record types) report records on the
+  server that are not in the zone file; exit status 1 if any are found, 5 if the transfer fails
+- new options --port, --timeout, --tcp; the server name may now resolve to IPv4 and IPv6 addresses
+- RRSIG, NSEC, NSEC3, NSEC3PARAM and DNSKEY records are skipped by default; --dnssec compares them
+- -t/--ttl renamed to -t/--ignore-ttl (the old help text said the opposite of what it did);
+  -t and --ttl still work
+- packaging: pyproject.toml replaces setup.py (distutils is removed from Python 3.12), dnspython is a
+  declared dependency, Python 3.9 or later; the script is now the dns_compare module
+- added a pytest suite and GitHub Actions CI (Python 3.9 to 3.13)
+- README: real example output, options table, correct install command
 0.0.5   2026/12/15
 - exit status is now 1 when any record mismatches (0 = all matched, 2 = bad usage, 3 = server name
   did not resolve, 4 = zone file could not be loaded)
