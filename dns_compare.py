@@ -34,7 +34,10 @@ import socket
 import sys
 
 import dns.exception
+import dns.name
+import dns.query
 import dns.rdataclass
+import dns.rdataset
 import dns.rdatatype
 import dns.resolver
 import dns.zone
@@ -46,6 +49,10 @@ EXIT_MISMATCH = 1   # at least one record did not match
 EXIT_USAGE = 2      # missing or invalid arguments
 EXIT_SERVER = 3     # the --server name could not be resolved
 EXIT_ZONE = 4       # the zone file could not be loaded
+EXIT_XFR = 5        # --axfr was given but the zone transfer failed
+
+# Record types looked for by --extra unless --probe-types says otherwise
+DEFAULT_PROBE_TYPES = "A,AAAA,CNAME,MX,TXT,SRV,CAA,PTR"
 
 # Records that depend on the signing keys of a particular server. They never carry
 # over in a migration, so they are skipped unless --dnssec is given.
@@ -80,6 +87,16 @@ def build_parser():
     parser.add_option("--dnssec", dest="dnssec", action="store_true", default=False,
                         help="also compare DNSSEC records: RRSIG, NSEC, NSEC3, NSEC3PARAM, "
                              "DNSKEY (default: skipped)")
+    # reverse check: records on the server that are not in the zone file
+    parser.add_option("--axfr", dest="axfr", action="store_true", default=False,
+                        help="also report records on the server that are not in the zone file, "
+                             "by transferring the zone (AXFR) from the server")
+    parser.add_option("--extra", dest="extra", action="store_true", default=False,
+                        help="like --axfr for servers that refuse zone transfers: ask for more "
+                             "record types at each name in the zone file and report what the "
+                             "server returns. Cannot find names that are not in the zone file")
+    parser.add_option("--probe-types", dest="probe_types", metavar="TYPES",
+                        help="comma-separated record types for --extra (default: %s)" % DEFAULT_PROBE_TYPES)
     # connection options
     parser.add_option("-p", "--port", dest="port", type="int", default=53, metavar="PORT",
                         help="port of the DNS server (default: 53)")
@@ -140,15 +157,16 @@ def lookup(resolver, name, rdtype, rdclass, tcp=False):
 def show(label, name, expected, received, resolved=None):
     print("(%s) query: %s" % (label, name))
     if received is not None and not isinstance(received, str) and len(received) > 1:
-        print("Expected:")
-        print(expected)
+        if expected is not None:
+            print("Expected:")
+            print(expected)
         print("Received: ")
         print(received)
-    elif resolved is not None:
-        print("Expected: ", expected, ' (', resolved, ')')
-        print("Received: ", received)
     else:
-        print("Expected: ", expected)
+        if resolved is not None:
+            print("Expected: ", expected, ' (', resolved, ')')
+        elif expected is not None:
+            print("Expected: ", expected)
         print("Received: ", received)
 
 
@@ -215,6 +233,84 @@ def compare_records(zone, resolver, opts):
     return matches, cnamematches, mismatches, failures
 
 
+def parse_probe_types(text):
+    """Turn "A,TXT" into a list of rdtypes. Raises ValueError for a bad type."""
+    types = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            rdtype = dns.rdatatype.from_text(part.upper())
+        except DNSException:
+            raise ValueError("unknown record type '%s'" % part)
+        if dns.rdatatype.is_metatype(rdtype):
+            raise ValueError("'%s' is not a record type that can be stored in a zone" % part)
+        if rdtype not in types:
+            types.append(rdtype)
+    if not types:
+        raise ValueError("no record types given")
+    return types
+
+
+def fetch_zone(addresses, zone, port=53, timeout=10.0):
+    """Transfer the zone (AXFR) from the first address that works.
+
+    Returns a list of (name, rdataset). Raises OSError, EOFError or DNSException.
+    """
+    error = None
+    for address in addresses:
+        try:
+            records = {}
+            for message in dns.query.xfr(address, dns.name.from_text(zone), port=port,
+                                         timeout=timeout, relativize=False):
+                for rrset in message.answer:
+                    key = (rrset.name, rrset.rdtype, rrset.covers)
+                    if key not in records:
+                        records[key] = (rrset.name, dns.rdataset.Rdataset(rrset.rdclass, rrset.rdtype, rrset.covers))
+                    records[key][1].update(rrset)
+            return list(records.values())
+        except (OSError, EOFError, DNSException) as e:
+            error = e
+    raise error
+
+
+def extras_from_axfr(zone, server_records, opts):
+    """Records the server has, as (name, rdataset), whose name and type are not in the zone file.
+
+    Extra values inside a record set that the zone file does have are not listed here:
+    the forward comparison already reports those as a mismatch.
+    """
+    extras = [(name, rdataset) for (name, rdataset) in server_records
+              if not skipped(rdataset.rdtype, opts)
+              and zone.get_rdataset(name, rdataset.rdtype, rdataset.covers) is None]
+    return sorted(extras, key=lambda item: (item[0], item[1].rdtype))
+
+
+def extras_from_probe(zone, resolver, probe_types, opts):
+    """Ask the server for more record types at every name in the zone file.
+
+    Returns (extras, failed) where extras is a list of (name, rdataset) the server
+    answered but the zone file does not have, and failed counts queries that got
+    no usable answer (timeout, server error), so the result may be incomplete.
+    """
+    extras = []
+    failed = 0
+    for name in sorted(zone.nodes):
+        if zone.get_rdataset(name, dns.rdatatype.CNAME) is not None:
+            continue    # a name with a CNAME has no other records; the server would follow it
+        for rdtype in probe_types:
+            if skipped(rdtype, opts) or zone.get_rdataset(name, rdtype) is not None:
+                continue
+            rrset, status = lookup(resolver, name, rdtype, dns.rdataclass.IN, opts.tcp)
+            if rrset is None:
+                if status not in ('NXDOMAIN', 'NODATA'):
+                    failed += 1
+            elif rrset.name == name and rrset.rdtype == rdtype:
+                extras.append((name, rrset.to_rdataset()))
+    return extras, failed
+
+
 def main(argv=None):
     """Run the comparison. Returns the process exit status."""
     parser = build_parser()
@@ -223,6 +319,19 @@ def main(argv=None):
     if opts.zone is None or opts.zonefile is None or opts.nameserver is None:
         print("Error: required arguments: --zone, --file, --server (or --help)", file=sys.stderr)
         return EXIT_USAGE
+    probe_types = None
+    if opts.axfr and opts.extra:
+        print("Error: --axfr and --extra cannot be used together", file=sys.stderr)
+        return EXIT_USAGE
+    if opts.probe_types is not None and not opts.extra:
+        print("Error: --probe-types needs --extra", file=sys.stderr)
+        return EXIT_USAGE
+    if opts.extra:
+        try:
+            probe_types = parse_probe_types(opts.probe_types or DEFAULT_PROBE_TYPES)
+        except ValueError as e:
+            print("Error: --probe-types: %s" % e, file=sys.stderr)
+            return EXIT_USAGE
     try:
         z = dns.zone.from_file(opts.zonefile, origin=opts.zone, relativize=False, check_origin=False)
     except (OSError, DNSException) as e:
@@ -238,6 +347,31 @@ def main(argv=None):
     matches, cnamematches, mismatches, failures = compare_records(z, r, opts)
 
     print("done")
+
+    extras = None       # None: reverse check not requested, or it failed
+    xfr_failed = False
+    probe_failed = 0
+    if opts.axfr:
+        try:
+            timeout = opts.timeout if opts.timeout is not None else 10.0
+            extras = extras_from_axfr(z, fetch_zone(addresses, opts.zone, opts.port, timeout), opts)
+        except (OSError, EOFError, DNSException) as e:
+            print("\nError: zone transfer from %s failed: %s" % (opts.nameserver, str(e) or type(e).__name__),
+                  file=sys.stderr)
+            xfr_failed = True
+    elif opts.extra:
+        extras, probe_failed = extras_from_probe(z, r, probe_types, opts)
+    if extras is not None:
+        print("\nExtra records on the server (not in the zone file):")
+        for name, rdataset in extras:
+            print("----")
+            show('EXTRA', name, None, rdataset)
+        if not extras:
+            print("none")
+        if probe_failed:
+            print("Warning: %d queries got no usable answer (timeout or server error), "
+                  "so the extra record check may be incomplete" % probe_failed, file=sys.stderr)
+
     print("\nResults:")
     print("Matches:       ", matches)
     if opts.lookup_cnames and cnamematches > 0:
@@ -245,7 +379,11 @@ def main(argv=None):
     print("Mis-matches:   ", mismatches)
     for reason in sorted(failures):
         print("  no answer (%s): %d" % (reason, failures[reason]))
-    return EXIT_MISMATCH if mismatches else EXIT_OK
+    if extras is not None:
+        print("Extra:         ", len(extras))
+    if xfr_failed:
+        return EXIT_XFR
+    return EXIT_MISMATCH if (mismatches or extras) else EXIT_OK
 
 
 if __name__ == '__main__':
