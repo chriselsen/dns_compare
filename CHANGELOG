@@ -1,3 +1,11 @@
+0.0.5   2026/12/15
+- exit status is now 1 when any record mismatches (0 = all matched, 2 = bad usage, 3 = server name
+  did not resolve, 4 = zone file could not be loaded)
+- failed lookups are reported by reason (NXDOMAIN, NODATA, TIMEOUT, SERVER-ERROR) instead of "None",
+  and counted separately in the results
+- fixed --cname double-counting matches as mismatches; it no longer crashes when a lookup fails
+- zone file load errors print a message instead of a traceback
+- error messages go to stderr
 0.0.4   2023/06/20
 - Updated for Python3
 
