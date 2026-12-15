@@ -29,18 +29,31 @@ class FakeServer:
         self.refuse_axfr = refuse_axfr
         self.queries = []           # (qname, qtype, transport) of every query seen
         self._stop = threading.Event()
-        family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        self._udp = socket.socket(family, socket.SOCK_DGRAM)
-        self._tcp = socket.socket(family, socket.SOCK_STREAM)
-        self._tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._udp.bind((host, 0))
+        self._udp, self._tcp = self._bind(host)
         self.port = self._udp.getsockname()[1]
-        self._tcp.bind((host, self.port))
         self._tcp.listen(8)
         for sock in (self._udp, self._tcp):
             sock.settimeout(0.1)
         self._threads = [threading.Thread(target=self._serve_udp, daemon=True),
                          threading.Thread(target=self._serve_tcp, daemon=True)]
+
+    @staticmethod
+    def _bind(host):
+        """Bind UDP and TCP to the same free port. The OS picks the UDP port, and the TCP
+        port with that number can already be taken, so try again with another one."""
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        for _ in range(50):
+            udp = socket.socket(family, socket.SOCK_DGRAM)
+            tcp = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                udp.bind((host, 0))
+                tcp.bind((host, udp.getsockname()[1]))
+                return udp, tcp
+            except OSError:
+                udp.close()
+                tcp.close()
+        raise OSError("no free port for the fake DNS server")
 
     def start(self):
         for t in self._threads:
