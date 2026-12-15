@@ -29,7 +29,7 @@
 #   joe miller, <joeym@joeym.net>, 12/16/2010
 #   Christian Elsen, https://github.com/chriselsen/, 06/20/2023, Adapted to Python3
 #
-from optparse import OptionParser
+from optparse import OptionParser, SUPPRESS_HELP
 import socket
 import sys
 
@@ -46,6 +46,13 @@ EXIT_MISMATCH = 1   # at least one record did not match
 EXIT_USAGE = 2      # missing or invalid arguments
 EXIT_SERVER = 3     # the --server name could not be resolved
 EXIT_ZONE = 4       # the zone file could not be loaded
+
+# Records that depend on the signing keys of a particular server. They never carry
+# over in a migration, so they are skipped unless --dnssec is given.
+DNSSEC_TYPES = frozenset([
+    dns.rdatatype.RRSIG, dns.rdatatype.NSEC, dns.rdatatype.NSEC3,
+    dns.rdatatype.NSEC3PARAM, dns.rdatatype.DNSKEY,
+])
 
 
 def build_parser():
@@ -64,17 +71,60 @@ def build_parser():
                         help="compare SOA records (default: false)")
     parser.add_option("-n","--ns", dest="compare_ns", action="store_true", default=False,
                         help="compare NS records (default: false)")
-    parser.add_option("-t","--ttl", dest="compare_ttl", action="store_false", default=True,
-                        help="compare TTL values (default: true)")
+    parser.add_option("-t","--ignore-ttl", dest="compare_ttl", action="store_false", default=True,
+                        help="do not compare TTL values")
+    # old name of --ignore-ttl, kept so existing command lines keep working
+    parser.add_option("--ttl", dest="compare_ttl", action="store_false", help=SUPPRESS_HELP)
     parser.add_option("-c","--cname", dest="lookup_cnames", action="store_true", default=False,
                         help="lookup cname-values that do not match (default: false)")
+    parser.add_option("--dnssec", dest="dnssec", action="store_true", default=False,
+                        help="also compare DNSSEC records: RRSIG, NSEC, NSEC3, NSEC3PARAM, "
+                             "DNSKEY (default: skipped)")
+    # connection options
+    parser.add_option("-p", "--port", dest="port", type="int", default=53, metavar="PORT",
+                        help="port of the DNS server (default: 53)")
+    parser.add_option("-T", "--timeout", dest="timeout", type="float", metavar="SECONDS",
+                        help="give up on a query after this many seconds (default: 5)")
+    parser.add_option("--tcp", dest="tcp", action="store_true", default=False,
+                        help="send queries over TCP instead of UDP (default: false)")
     return parser
 
 
-def lookup(resolver, name, rdtype, rdclass):
+def resolve_server(host):
+    """Return the IP addresses of host, IPv4 first, then IPv6. Raises OSError."""
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    addresses = []
+    for family in (socket.AF_INET, socket.AF_INET6):
+        for info in infos:
+            address = info[4][0]
+            if info[0] == family and address not in addresses:
+                addresses.append(address)
+    return addresses
+
+
+def make_resolver(addresses, opts):
+    r = dns.resolver.Resolver(configure=False)
+    r.nameservers = addresses
+    r.port = opts.port
+    if opts.timeout is not None:
+        r.timeout = opts.timeout
+        r.lifetime = opts.timeout
+    return r
+
+
+def skipped(rdtype, opts):
+    """True if records of this type are left out of the comparison."""
+    if rdtype == dns.rdatatype.SOA:
+        return not opts.compare_soa
+    if rdtype == dns.rdatatype.NS:
+        return not opts.compare_ns
+    return rdtype in DNSSEC_TYPES and not opts.dnssec
+
+
+def lookup(resolver, name, rdtype, rdclass, tcp=False):
     """Query the server. Returns (rrset, None) on success or (None, reason) on failure."""
     try:
-        return resolver.resolve(name, rdtype, rdclass).rrset, None
+        return resolver.resolve(name, rdtype, rdclass, tcp=tcp).rrset, None
     except dns.resolver.NXDOMAIN:
         return None, 'NXDOMAIN'
     except dns.resolver.NoAnswer:
@@ -113,15 +163,13 @@ def compare_records(zone, resolver, opts):
     mismatches = 0
     failures = {}
     for (name, rdataset) in zone.iterate_rdatasets():
-        if rdataset.rdtype == dns.rdatatype.SOA and not opts.compare_soa:
-            continue
-        if rdataset.rdtype == dns.rdatatype.NS and not opts.compare_ns:
+        if skipped(rdataset.rdtype, opts):
             continue
         match = False
         cname_match = False
         result = None
         resolved = None     # with --cname: A records of the CNAME target
-        rrset, status = lookup(resolver, name, rdataset.rdtype, rdataset.rdclass)
+        rrset, status = lookup(resolver, name, rdataset.rdtype, rdataset.rdclass, opts.tcp)
         if rrset is not None:
             result = rrset.to_rdataset()
             if result == rdataset and (not opts.compare_ttl or result.ttl == rdataset.ttl):
@@ -130,8 +178,8 @@ def compare_records(zone, resolver, opts):
                 and rdataset.rdtype == dns.rdatatype.CNAME and rdataset.rdclass == dns.rdataclass.IN):
             # The server may have flattened the CNAME into address records. Treat it as
             # a match if the name resolves to the same A records as the CNAME target.
-            a_rrset, _ = lookup(resolver, name, dns.rdatatype.A, dns.rdataclass.IN)
-            t_rrset, _ = lookup(resolver, rdataset[0].target, dns.rdatatype.A, dns.rdataclass.IN)
+            a_rrset, _ = lookup(resolver, name, dns.rdatatype.A, dns.rdataclass.IN, opts.tcp)
+            t_rrset, _ = lookup(resolver, rdataset[0].target, dns.rdatatype.A, dns.rdataclass.IN, opts.tcp)
             if a_rrset is not None and t_rrset is not None:
                 result = a_rrset.to_rdataset()
                 resolved = t_rrset.to_rdataset()
@@ -180,12 +228,12 @@ def main(argv=None):
     except (OSError, DNSException) as e:
         print("Error: could not load zone file %s: %s" % (opts.zonefile, e), file=sys.stderr)
         return EXIT_ZONE
-    r = dns.resolver.Resolver(configure=False)
     try:
-        r.nameservers = socket.gethostbyname_ex(opts.nameserver)[2]
-    except socket.error:
+        addresses = resolve_server(opts.nameserver)
+    except OSError:
         print("Error: could not resolve 'host' %s" % opts.nameserver, file=sys.stderr)
         return EXIT_SERVER
+    r = make_resolver(addresses, opts)
 
     matches, cnamematches, mismatches, failures = compare_records(z, r, opts)
 
