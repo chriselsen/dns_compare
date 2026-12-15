@@ -82,7 +82,7 @@ When the server gives no answer, the reason is shown in place of the record and 
 | `-n`, `--ns` | also compare NS records |
 | `-t`, `--ignore-ttl` | do not compare TTL values |
 | `-c`, `--cname` | for a CNAME the server does not return as a CNAME, accept the server's address records if they equal the CNAME target's |
-| `--dnssec` | also compare RRSIG, NSEC, NSEC3, NSEC3PARAM and DNSKEY records |
+| `--dnssec` | also compare RRSIG, NSEC, NSEC3, NSEC3PARAM and DNSKEY records, and BIND's signing-state record (type 65534) |
 | `--axfr` | also report records on the server that are not in the zone file, using a zone transfer |
 | `--extra` | also report extra records by asking for more record types at each name (for servers that refuse zone transfers) |
 | `--probe-types TYPES` | comma-separated record types for `--extra` (default: `A,AAAA,CNAME,MX,TXT,SRV,CAA,PTR`) |
@@ -93,6 +93,18 @@ When the server gives no answer, the reason is shown in place of the record and 
 By default, SOA and NS records are ignored because these records are likely
 to change when migrating a zone between DNS services. Specify `--soa` or `--ns` to enable checking of them.
 DNSSEC records are ignored by default for a similar reason: the keys belong to one server and do not carry over.
+This includes the record (type 65534) that BIND uses to keep its signing state, which can appear in a zone transfer.
+
+## Delegations
+
+A zone can hand a subdomain to other nameservers (`sub IN NS ns.sub.example.com.`). A server does not answer
+authoritatively for names at or below such a delegation. It replies with a referral, so the records there cannot be
+checked by asking the server:
+
+* Glue records (the addresses of the delegated nameservers, such as `ns.sub IN A ...`) are skipped and counted as
+  `Skipped glue` in the results. Use `--verbose` to see which ones.
+* With `--ns`, the NS records of the delegation itself are compared using the server's referral.
+* A DS record at a delegation is compared like any other record.
 
 Comparing TTLs can be disabled with `--ignore-ttl` (`-t`). This is useful when transferring DNS to a provider
 that offers only specific TTL values. (`--ttl` is an older spelling of the same option and still works.)

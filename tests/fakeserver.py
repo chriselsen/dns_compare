@@ -4,6 +4,7 @@ It answers from a zone given as BIND text, over UDP and TCP, on an ephemeral por
 Special names:
   timeout*   queries are silently dropped
   servfail*  answered with SERVFAIL
+Names at or below a delegation (an NS record that is not at the apex) get a referral.
 AXFR is answered over TCP in a single message, or REFUSED if refuse_axfr is set.
 """
 import socket
@@ -28,18 +29,31 @@ class FakeServer:
         self.refuse_axfr = refuse_axfr
         self.queries = []           # (qname, qtype, transport) of every query seen
         self._stop = threading.Event()
-        family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        self._udp = socket.socket(family, socket.SOCK_DGRAM)
-        self._tcp = socket.socket(family, socket.SOCK_STREAM)
-        self._tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._udp.bind((host, 0))
+        self._udp, self._tcp = self._bind(host)
         self.port = self._udp.getsockname()[1]
-        self._tcp.bind((host, self.port))
         self._tcp.listen(8)
         for sock in (self._udp, self._tcp):
             sock.settimeout(0.1)
         self._threads = [threading.Thread(target=self._serve_udp, daemon=True),
                          threading.Thread(target=self._serve_tcp, daemon=True)]
+
+    @staticmethod
+    def _bind(host):
+        """Bind UDP and TCP to the same free port. The OS picks the UDP port, and the TCP
+        port with that number can already be taken, so try again with another one."""
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        for _ in range(50):
+            udp = socket.socket(family, socket.SOCK_DGRAM)
+            tcp = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                udp.bind((host, 0))
+                tcp.bind((host, udp.getsockname()[1]))
+                return udp, tcp
+            except OSError:
+                udp.close()
+                tcp.close()
+        raise OSError("no free port for the fake DNS server")
 
     def start(self):
         for t in self._threads:
@@ -69,6 +83,9 @@ class FakeServer:
             return [resp]
         if qtype == dns.rdatatype.AXFR:
             return self._axfr(resp, transport)
+        cut = self._zone_cut(qname)
+        if cut is not None and not (qname == cut and qtype == dns.rdatatype.DS):
+            return [self._referral(resp, cut)]
         node = self.zone.get_node(qname)
         if node is None:
             resp.set_rcode(dns.rcode.NXDOMAIN)
@@ -86,6 +103,25 @@ class FakeServer:
         if rdataset is not None:
             resp.answer.append(dns.rrset.from_rdata_list(qname, rdataset.ttl, list(rdataset)))
         return [resp]
+
+    def _zone_cut(self, qname):
+        """The outermost delegation that qname is at or below, or None."""
+        cuts = [name for name, rdataset in self.zone.iterate_rdatasets()
+                if rdataset.rdtype == dns.rdatatype.NS and name != self.origin
+                and qname.is_subdomain(name)]
+        return min(cuts, key=len) if cuts else None
+
+    def _referral(self, resp, cut):
+        """Not authoritative: NS records in the authority section, glue in additional."""
+        resp.flags &= ~dns.flags.AA
+        ns = self.zone.get_rdataset(cut, dns.rdatatype.NS)
+        resp.authority.append(dns.rrset.from_rdata_list(cut, ns.ttl, list(ns)))
+        for rdata in ns:
+            for rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA):
+                glue = self.zone.get_rdataset(rdata.target, rdtype)
+                if glue is not None:
+                    resp.additional.append(dns.rrset.from_rdata_list(rdata.target, glue.ttl, list(glue)))
+        return resp
 
     def _axfr(self, resp, transport):
         if transport != "tcp" or self.refuse_axfr:
