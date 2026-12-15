@@ -79,9 +79,23 @@ respectively, to enable checking of SOA and NS records.
 Comparing TTLs can be disabled with `-t` option. This is useful when transferring DNS to a provider
 that offers only specific TTL values.
 
+Records the server does not answer are reported with the reason (`NXDOMAIN`, `NODATA`, `TIMEOUT` or
+`SERVER-ERROR`) and counted in the results. If the server returns address records where the zone file has a
+CNAME (for example a flattened CNAME), use `-c` to compare them against the CNAME target's addresses.
+
+## Exit status
+
+| Code | Meaning |
+|------|---------|
+| 0 | all records matched |
+| 1 | at least one record did not match |
+| 2 | missing or invalid arguments |
+| 3 | the `--server` name could not be resolved |
+| 4 | the zone file could not be loaded |
+
 ## TODO
 
-- Print separate count of NXDOMAIN in results?
+- Report records that exist on the server but not in the zone file.
 
 ## Authors
 

@@ -2,7 +2,7 @@ from distutils.core import setup
 
 setup(
     name='dns_compare',
-    version='0.0.4',
+    version='0.0.5',
     author='Christian Elsen',
     scripts=['dns_compare'],
     url='https://github.com/chriselsen/dns_compare',

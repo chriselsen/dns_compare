@@ -20,7 +20,8 @@
 #       $ dns_compare.py -z example.com --file example.com.zone --server 10.1.1.1
 #       ....X...X..done
 #       Results:
-#       9 passed / 2 fail
+#       Matches:        9
+#       Mis-matches:    2
 #
 #   NOTE: use -v to get a very verbose view of each dns record as it is checked
 #
@@ -68,95 +69,111 @@ if __name__ == '__main__':
     (opts, remaining_args) = parser.parse_args()
 
     # check for required options, since optparse doesn't support required options
-    if opts.zone == None or opts.zonefile == None or opts.nameserver == None:
-        print("Error: required arguments: --zone, --file, --server (or --help)")
+    if opts.zone is None or opts.zonefile is None or opts.nameserver is None:
+        print("Error: required arguments: --zone, --file, --server (or --help)", file=sys.stderr)
         sys.exit(2)
 
-    z = dns.zone.from_file(opts.zonefile, origin=opts.zone, relativize=False, check_origin=False)
-
+    try:
+        z = dns.zone.from_file(opts.zonefile, origin=opts.zone, relativize=False, check_origin=False)
+    except (OSError, DNSException) as e:
+        print("Error: could not load zone file %s: %s" % (opts.zonefile, e), file=sys.stderr)
+        sys.exit(4)
     r = dns.resolver.Resolver(configure=False)
     try:
         r.nameservers = socket.gethostbyname_ex(opts.nameserver)[2]
     except socket.error:
-        print("Error: could not resolve 'host' %s" % opts.nameserver)
+        print("Error: could not resolve 'host' %s" % opts.nameserver, file=sys.stderr)
         sys.exit(3)
-
     matches=0
     cnamematches=0
     mismatches=0
+    failures = {}   # lookup failure reason -> count (these are also counted as mismatches)
+
+    def show(label, name, expected, received, resolved=None):
+        print("(%s) query: %s" % (label, name))
+        if received is not None and not isinstance(received, str) and len(received) > 1:
+            print("Expected:")
+            print(expected)
+            print("Received: ")
+            print(received)
+        elif resolved is not None:
+            print("Expected: ", expected, ' (', resolved, ')')
+            print("Received: ", received)
+        else:
+            print("Expected: ", expected)
+            print("Received: ", received)
+
     for (name, rdataset) in z.iterate_rdatasets():
         if rdataset.rdtype == SOA and not opts.compare_soa:
             continue
         if rdataset.rdtype == NS and not opts.compare_ns:
             continue
-
         match = False
+        cname_match = False
         result = None
+        status = None       # why the lookup produced no answer
+        resolved = None     # with --cname: A records of the CNAME target
         try:
             ans = r.resolve(name, rdataset.rdtype, rdataset.rdclass)
             result = ans.rrset.to_rdataset()
-            if result == rdataset:
-                if opts.compare_ttl:
-                    if result.ttl == rdataset.ttl:
-                        match = True
-                else:
-                    match = True
+            if result == rdataset and (not opts.compare_ttl or result.ttl == rdataset.ttl):
+                match = True
+        except dns.resolver.NXDOMAIN:
+            status = 'NXDOMAIN'
+        except dns.resolver.NoAnswer:
+            status = 'NODATA'
+        except dns.exception.Timeout:
+            status = 'TIMEOUT'
+        except dns.resolver.NoNameservers:
+            status = 'SERVER-ERROR'
         except DNSException as e:
-            pass
-
-        if opts.lookup_cnames and match == False and result == None and rdataset.rdtype == dns.rdatatype.CNAME and rdataset.rdclass == dns.rdataclass.IN:
-            ans_a = r.query(name, dns.rdatatype.A, dns.rdataclass.IN)
-            result_a = ans_a.rrset.to_rdataset()
-            if ans_a != None:
-                ans_cname = r.query(rdataset[0].target, dns.rdatatype.A, dns.rdataclass.IN)
-                result_cname = ans_cname.rrset.to_rdataset()
-                print("----")
-                if result_cname == result_a:
-                    print("(%s) query: %s" % ("CName-Match", name))
-                    cnamematches += 1
-                else:
-                    print("(%s) query: %s" % ("MIS-Match", name))
-                    mismatches += 1
-                print("Expected: ", rdataset, ' (', result_cname, ')')
-                print("Received: ", result_a)
-                pass
-
-        if opts.verbose:
-            description = 'Match' if match else 'MIS-MATCH'
-            print("----")
-            print("(%s) query: %s" % (description, name))
-            if result != None and len(result) > 1:
-                print("Expected:")
-                print(rdataset)
-                print("Received: ")
-                print(result)
-            else:
-                print("Expected: ", rdataset)
-                print("Received: ", result)
-
+            status = type(e).__name__
+        if (opts.lookup_cnames and not match and result is None
+                and rdataset.rdtype == dns.rdatatype.CNAME and rdataset.rdclass == dns.rdataclass.IN):
+            # The server may have flattened the CNAME into address records. Treat it as
+            # a match if the name resolves to the same A records as the CNAME target.
+            try:
+                result = r.resolve(name, dns.rdatatype.A, dns.rdataclass.IN).rrset.to_rdataset()
+                resolved = r.resolve(rdataset[0].target, dns.rdatatype.A, dns.rdataclass.IN).rrset.to_rdataset()
+                cname_match = (result == resolved)
+                status = None
+            except DNSException:
+                result = None
+        received = result if result is not None else status
         if match:
-            if not opts.verbose:
+            if opts.verbose:
+                print("----")
+                show('Match', name, rdataset, received)
+            else:
                 sys.stdout.write('.')
                 sys.stdout.flush()
             matches += 1
+        elif cname_match:
+            if not opts.verbose:
+                sys.stdout.write('C')
+            print("----")
+            show('CName-Match', name, rdataset, received, resolved)
+            sys.stdout.flush()
+            cnamematches += 1
         else:
             if not opts.verbose:
                 sys.stdout.write('X')
-                print("\n(MIS-MATCH) query: %s" % name)
-                if result != None and len(result) > 1:
-                    print("Expected:")
-                    print(rdataset)
-                    print("Received: ")
-                    print(result)
-                else:
-                    print("Expected: ", rdataset)
-                    print("Received: ", result)
-                sys.stdout.flush()
+                print()
+            else:
+                print("----")
+            show('MIS-MATCH', name, rdataset, received, resolved)
+            sys.stdout.flush()
             mismatches += 1
+            if result is None:
+                failures[status] = failures.get(status, 0) + 1
     print("done")
-
     print("\nResults:")
     print("Matches:       ", matches)
     if opts.lookup_cnames and cnamematches > 0:
         print("CName-matches: ", cnamematches)
     print("Mis-matches:   ", mismatches)
+    for reason in sorted(failures):
+        print("  no answer (%s): %d" % (reason, failures[reason]))
+    # exit status: 0 = everything matched, 1 = at least one mismatch
+    # (2 = bad usage, 3 = server name did not resolve, 4 = zone file could not be loaded)
+    sys.exit(1 if mismatches else 0)
