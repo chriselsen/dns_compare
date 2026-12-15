@@ -154,5 +154,7 @@ The tests run against a small fake DNS server on the loopback interface, so they
 
 ## Authors
 
-- [Joe Miller](http://github.com/joemiller)
-- [Christian Elsen](https://github.com/chriselsen/)
+- [Joe Miller](https://github.com/joemiller): original author (2010).
+- [Thorbjörn Backlund](https://github.com/puggan): CNAME matching (`-c`) and multi-line output (2018).
+- [Christian Elsen](https://github.com/chriselsen/): maintains this fork. Python 3 port (2023), error reporting and
+  exit codes, the reverse check (`--axfr`, `--extra`), connection options, tests, CI and packaging.

@@ -6,11 +6,15 @@ build-backend = "setuptools.build_meta"
 name = "dns_compare"
 version = "0.1.0"
 description = "Compare the records in a BIND zone file with what an authoritative DNS server returns"
-readme = { file = "README.markdown", content-type = "text/markdown" }
+readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "Christian Elsen" }]
+authors = [
+    { name = "Joe Miller" },
+    { name = "Thorbjörn Backlund" },
+    { name = "Christian Elsen" },
+]
 dependencies = ["dnspython>=2.0"]
 classifiers = [
     "Environment :: Console",

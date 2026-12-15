@@ -27,6 +27,7 @@
 #
 # Author:
 #   joe miller, <joeym@joeym.net>, 12/16/2010
+#   Thorbjörn Backlund, https://github.com/puggan, 2018, CNAME matching and multi-line output
 #   Christian Elsen, https://github.com/chriselsen/, 06/20/2023, Adapted to Python3
 #
 from optparse import OptionParser, SUPPRESS_HELP
