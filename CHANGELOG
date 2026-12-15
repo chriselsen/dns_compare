@@ -1,3 +1,11 @@
+0.1.1   2026/12/15
+- records at or below a delegation (glue) were reported as mismatches because a server answers with a
+  referral for them; glue is now skipped and counted as "Skipped glue", and with --ns the NS records of
+  the delegation are compared using the referral
+- BIND's signing-state record (type 65534) is treated as a DNSSEC record, so it is no longer reported as
+  an extra record by --axfr unless --dnssec is given
+- --extra no longer probes names at or below a delegation
+- found by testing against BIND 9.18; the tests now cover delegations (the fake server sends referrals)
 0.1.0   2026/12/15
 - reverse check: --axfr (zone transfer) and --extra (probe more record types) report records on the
   server that are not in the zone file; exit status 1 if any are found, 5 if the transfer fails

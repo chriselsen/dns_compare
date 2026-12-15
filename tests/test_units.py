@@ -23,7 +23,7 @@ class FakeResolver:
         self.errors = errors or {}
         self.calls = []
 
-    def resolve(self, name, rdtype, rdclass, tcp=False):
+    def resolve(self, name, rdtype, rdclass, tcp=False, raise_on_no_answer=True):
         key = (name.to_text(), dns.rdatatype.to_text(rdtype))
         self.calls.append((key, tcp))
         if key in self.errors:
@@ -66,8 +66,7 @@ def test_compare_records_counts(capsys):
                  ("b.example.com.", "A"): rrset("b.example.com.", "A", 300, "10.9.9.9")},
         errors={("c.example.com.", "A"): dns.exception.Timeout()})
     opts = dns_compare.build_parser().parse_args([])[0]
-    matches, cname_matches, mismatches, failures = dns_compare.compare_records(zone, resolver, opts)
-    assert (matches, cname_matches, mismatches, failures) == (1, 0, 2, {"TIMEOUT": 1})
+    assert dns_compare.compare_records(zone, resolver, opts) == (1, 0, 2, {"TIMEOUT": 1}, 0)
 
 
 def test_resolve_server_orders_ipv4_first_and_dedupes(monkeypatch):
@@ -91,3 +90,43 @@ def test_make_resolver_applies_options():
     assert (resolver.nameservers, resolver.port, resolver.timeout, resolver.lifetime) == (["192.0.2.1"], 5353, 2.5, 2.5)
     default = dns_compare.make_resolver(["192.0.2.1"], dns_compare.build_parser().parse_args([])[0])
     assert default.port == 53
+
+
+def test_lookup_referral_reads_the_authority_section():
+    name = dns.name.from_text("sub.example.com.")
+    referral = rrset("sub.example.com.", "NS", 300, "ns.sub.example.com.")
+
+    class Referring(FakeResolver):
+        def resolve(self, name, rdtype, rdclass, tcp=False, raise_on_no_answer=True):
+            assert raise_on_no_answer is False
+            return SimpleNamespace(rrset=None, response=SimpleNamespace(authority=[referral]))
+
+    ns = dns.rdatatype.NS
+    assert dns_compare.lookup(Referring(), name, ns, dns.rdataclass.IN, referral=True) == (referral, None)
+    other = dns.name.from_text("other.example.com.")
+    assert dns_compare.lookup(Referring(), other, ns, dns.rdataclass.IN, referral=True) == (None, "NODATA")
+
+
+@pytest.mark.parametrize("name, rdtype, role", [
+    ("www.example.com.", "A", None),
+    ("sub.example.com.", "NS", "referral"),
+    ("sub.example.com.", "A", "glue"),
+    ("sub.example.com.", "DS", None),
+    ("ns.sub.example.com.", "A", "glue"),
+    ("a.sub.example.com.", "NS", "glue"),            # below another delegation
+    ("example.com.", "NS", None),                    # apex NS is not a delegation
+    ("subway.example.com.", "A", None),              # not below "sub"
+])
+def test_delegation_role(name, rdtype, role):
+    zone = dns.zone.from_text(zone_text("sub IN NS ns.sub.example.com.", "a.sub IN NS ns.other.net."),
+                              origin="example.com.", relativize=False)
+    cuts = dns_compare.delegation_points(zone)
+    assert cuts == {dns.name.from_text("sub.example.com."), dns.name.from_text("a.sub.example.com.")}
+    assert dns_compare.delegation_role(dns.name.from_text(name), dns.rdatatype.from_text(rdtype), cuts) == role
+
+
+def test_signing_state_type_counts_as_dnssec():
+    opts = dns_compare.build_parser().parse_args([])[0]
+    assert dns_compare.skipped(65534, opts)
+    opts = dns_compare.build_parser().parse_args(["--dnssec"])[0]
+    assert not dns_compare.skipped(65534, opts)

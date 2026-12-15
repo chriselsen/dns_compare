@@ -56,10 +56,11 @@ EXIT_XFR = 5        # --axfr was given but the zone transfer failed
 DEFAULT_PROBE_TYPES = "A,AAAA,CNAME,MX,TXT,SRV,CAA,PTR"
 
 # Records that depend on the signing keys of a particular server. They never carry
-# over in a migration, so they are skipped unless --dnssec is given.
+# over in a migration, so they are skipped unless --dnssec is given. 65534 is the type
+# BIND uses to keep its signing state in a zone; it shows up in zone transfers.
 DNSSEC_TYPES = frozenset([
     dns.rdatatype.RRSIG, dns.rdatatype.NSEC, dns.rdatatype.NSEC3,
-    dns.rdatatype.NSEC3PARAM, dns.rdatatype.DNSKEY,
+    dns.rdatatype.NSEC3PARAM, dns.rdatatype.DNSKEY, 65534,
 ])
 
 
@@ -87,7 +88,7 @@ def build_parser():
                         help="lookup cname-values that do not match (default: false)")
     parser.add_option("--dnssec", dest="dnssec", action="store_true", default=False,
                         help="also compare DNSSEC records: RRSIG, NSEC, NSEC3, NSEC3PARAM, "
-                             "DNSKEY (default: skipped)")
+                             "DNSKEY and BIND's signing-state record, type 65534 (default: skipped)")
     # reverse check: records on the server that are not in the zone file
     parser.add_option("--axfr", dest="axfr", action="store_true", default=False,
                         help="also report records on the server that are not in the zone file, "
@@ -139,10 +140,21 @@ def skipped(rdtype, opts):
     return rdtype in DNSSEC_TYPES and not opts.dnssec
 
 
-def lookup(resolver, name, rdtype, rdclass, tcp=False):
-    """Query the server. Returns (rrset, None) on success or (None, reason) on failure."""
+def lookup(resolver, name, rdtype, rdclass, tcp=False, referral=False):
+    """Query the server. Returns (rrset, None) on success or (None, reason) on failure.
+
+    With referral=True, an answer that only refers the query to another server is
+    accepted too, and the rrset is taken from its authority section. That is how a
+    server answers for the NS records at a delegation.
+    """
     try:
-        return resolver.resolve(name, rdtype, rdclass, tcp=tcp).rrset, None
+        answer = resolver.resolve(name, rdtype, rdclass, tcp=tcp, raise_on_no_answer=not referral)
+        if answer.rrset is not None:
+            return answer.rrset, None
+        for rrset in answer.response.authority:
+            if rrset.name == name and rrset.rdtype == rdtype:
+                return rrset, None
+        return None, 'NODATA'
     except dns.resolver.NXDOMAIN:
         return None, 'NXDOMAIN'
     except dns.resolver.NoAnswer:
@@ -171,24 +183,61 @@ def show(label, name, expected, received, resolved=None):
         print("Received: ", received)
 
 
+def delegation_points(zone):
+    """Names inside the zone where authority is handed to other nameservers."""
+    return frozenset(name for (name, rdataset) in zone.iterate_rdatasets()
+                     if rdataset.rdtype == dns.rdatatype.NS and name != zone.origin)
+
+
+def delegation_role(name, rdtype, cuts):
+    """How a record relates to the delegations in the zone.
+
+    None: an ordinary record. 'referral': the NS records at a delegation, which the
+    server answers with a referral. 'glue': anything else at or below a delegation,
+    which the server is not authoritative for and so cannot be asked about.
+    """
+    enclosing = [cut for cut in cuts if name.is_subdomain(cut)]
+    if not enclosing:
+        return None
+    if any(cut != name for cut in enclosing):
+        return 'glue'
+    if rdtype == dns.rdatatype.NS:
+        return 'referral'
+    if rdtype == dns.rdatatype.DS:
+        return None     # the parent zone is authoritative for the DS at a delegation
+    return 'glue'
+
+
 def compare_records(zone, resolver, opts):
     """Check every record in the zone file against the server.
 
-    Returns (matches, cname_matches, mismatches, failures) where failures maps a
-    lookup failure reason to a count (those are also counted as mismatches).
+    Returns (matches, cname_matches, mismatches, failures, glue) where failures maps a
+    lookup failure reason to a count (those are also counted as mismatches) and glue
+    is the number of glue records that were skipped.
     """
     matches = 0
     cnamematches = 0
     mismatches = 0
     failures = {}
+    glue = 0
+    cuts = delegation_points(zone)
     for (name, rdataset) in zone.iterate_rdatasets():
         if skipped(rdataset.rdtype, opts):
+            continue
+        role = delegation_role(name, rdataset.rdtype, cuts)
+        if role == 'glue':
+            glue += 1
+            if opts.verbose:
+                print("----")
+                print("(Skipped) query: %s" % name)
+                print("Reason:   glue at or below a delegation; the server only refers queries for it")
             continue
         match = False
         cname_match = False
         result = None
         resolved = None     # with --cname: A records of the CNAME target
-        rrset, status = lookup(resolver, name, rdataset.rdtype, rdataset.rdclass, opts.tcp)
+        rrset, status = lookup(resolver, name, rdataset.rdtype, rdataset.rdclass, opts.tcp,
+                               referral=(role == 'referral'))
         if rrset is not None:
             result = rrset.to_rdataset()
             if result == rdataset and (not opts.compare_ttl or result.ttl == rdataset.ttl):
@@ -231,7 +280,7 @@ def compare_records(zone, resolver, opts):
             mismatches += 1
             if result is None:
                 failures[status] = failures.get(status, 0) + 1
-    return matches, cnamematches, mismatches, failures
+    return matches, cnamematches, mismatches, failures, glue
 
 
 def parse_probe_types(text):
@@ -297,9 +346,12 @@ def extras_from_probe(zone, resolver, probe_types, opts):
     """
     extras = []
     failed = 0
+    cuts = delegation_points(zone)
     for name in sorted(zone.nodes):
         if zone.get_rdataset(name, dns.rdatatype.CNAME) is not None:
             continue    # a name with a CNAME has no other records; the server would follow it
+        if any(name.is_subdomain(cut) for cut in cuts):
+            continue    # at or below a delegation the server only gives referrals
         for rdtype in probe_types:
             if skipped(rdtype, opts) or zone.get_rdataset(name, rdtype) is not None:
                 continue
@@ -345,7 +397,7 @@ def main(argv=None):
         return EXIT_SERVER
     r = make_resolver(addresses, opts)
 
-    matches, cnamematches, mismatches, failures = compare_records(z, r, opts)
+    matches, cnamematches, mismatches, failures, glue = compare_records(z, r, opts)
 
     print("done")
 
@@ -380,6 +432,8 @@ def main(argv=None):
     print("Mis-matches:   ", mismatches)
     for reason in sorted(failures):
         print("  no answer (%s): %d" % (reason, failures[reason]))
+    if glue:
+        print("Skipped glue:  ", glue)
     if extras is not None:
         print("Extra:         ", len(extras))
     if xfr_failed:

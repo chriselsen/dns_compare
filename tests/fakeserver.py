@@ -4,6 +4,7 @@ It answers from a zone given as BIND text, over UDP and TCP, on an ephemeral por
 Special names:
   timeout*   queries are silently dropped
   servfail*  answered with SERVFAIL
+Names at or below a delegation (an NS record that is not at the apex) get a referral.
 AXFR is answered over TCP in a single message, or REFUSED if refuse_axfr is set.
 """
 import socket
@@ -69,6 +70,9 @@ class FakeServer:
             return [resp]
         if qtype == dns.rdatatype.AXFR:
             return self._axfr(resp, transport)
+        cut = self._zone_cut(qname)
+        if cut is not None and not (qname == cut and qtype == dns.rdatatype.DS):
+            return [self._referral(resp, cut)]
         node = self.zone.get_node(qname)
         if node is None:
             resp.set_rcode(dns.rcode.NXDOMAIN)
@@ -86,6 +90,25 @@ class FakeServer:
         if rdataset is not None:
             resp.answer.append(dns.rrset.from_rdata_list(qname, rdataset.ttl, list(rdataset)))
         return [resp]
+
+    def _zone_cut(self, qname):
+        """The outermost delegation that qname is at or below, or None."""
+        cuts = [name for name, rdataset in self.zone.iterate_rdatasets()
+                if rdataset.rdtype == dns.rdatatype.NS and name != self.origin
+                and qname.is_subdomain(name)]
+        return min(cuts, key=len) if cuts else None
+
+    def _referral(self, resp, cut):
+        """Not authoritative: NS records in the authority section, glue in additional."""
+        resp.flags &= ~dns.flags.AA
+        ns = self.zone.get_rdataset(cut, dns.rdatatype.NS)
+        resp.authority.append(dns.rrset.from_rdata_list(cut, ns.ttl, list(ns)))
+        for rdata in ns:
+            for rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA):
+                glue = self.zone.get_rdataset(rdata.target, rdtype)
+                if glue is not None:
+                    resp.additional.append(dns.rrset.from_rdata_list(rdata.target, glue.ttl, list(glue)))
+        return resp
 
     def _axfr(self, resp, transport):
         if transport != "tcp" or self.refuse_axfr:
